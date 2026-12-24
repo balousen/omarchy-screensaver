@@ -1,7 +1,15 @@
-use std::{env, process::ExitCode};
+use std::{
+    env,
+    path::Path,
+    process::ExitCode,
+    time::{SystemTime, UNIX_EPOCH},
+};
 
 use anyhow::{Context, Result};
-use omarchy_launch_screensaver::{engine::Animation, launch, options, options::Options, wayland};
+use omarchy_launch_screensaver::{
+    engine::Animation, launch, module::Module, options, options::Options, show,
+    wayland,
+};
 
 fn main() -> ExitCode {
     let parsed = match options::parse() {
@@ -22,6 +30,9 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    if let Some(directory) = &options.look {
+        return report(look(&options, directory, &input));
+    }
     if options.headless {
         return report(run_headless(options, input));
     }
@@ -36,6 +47,27 @@ fn report(result: Result<i32>) -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+fn look(options: &Options, directory: &Path, input: &str) -> Result<i32> {
+    let module = load_module(options, input)?.context("--look needs a --module")?;
+    show::look(&module, directory, options.seconds, seed(options))?;
+    Ok(0)
+}
+
+fn load_module(options: &Options, input: &str) -> Result<Option<Module>> {
+    let Some(path) = &options.module else {
+        return Ok(None);
+    };
+    Ok(Some(Module::load(path, &options.colors, input)?))
+}
+
+fn seed(options: &Options) -> i32 {
+    options.seed.unwrap_or_else(|| {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(1, |time| u64::from(time.subsec_nanos()) ^ time.as_secs())
+    }) as i32
 }
 
 fn run_overlay(options: Options, input: String) -> Result<i32> {
@@ -54,10 +86,14 @@ fn run_overlay(options: Options, input: String) -> Result<i32> {
     if env::var_os("WAYLAND_DISPLAY").is_none() && env::var_os("WAYLAND_SOCKET").is_none() {
         anyhow::bail!("no WAYLAND_DISPLAY (use --headless on this box)");
     }
+    // Before the cursor is hidden, so a module that will not load changes nothing.
+    let module = load_module(&options, &input)?;
+    let seed = seed(&options);
     launch::quiet_walker();
     let terminated = wayland::termination_flag()?;
     let _cursor = launch::CursorGuard::hide();
-    wayland::run(input, options, terminated).context("screensaver failed")?;
+    wayland::run(input, options, module.map(|module| (module, seed)), terminated)
+        .context("screensaver failed")?;
     Ok(0)
 }
 

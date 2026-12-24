@@ -15,8 +15,16 @@ use signal_hook::{
 use smithay_client_toolkit::{
     compositor::{CompositorHandler, CompositorState, FrameCallbackData, Region},
     delegate_registry,
+    dispatch2::Dispatch2,
     output::{OutputHandler, OutputState},
-    reexports::{calloop::EventLoop, calloop_wayland_source::WaylandSource},
+    reexports::{
+        calloop::{EventLoop, channel},
+        calloop_wayland_source::WaylandSource,
+        protocols::wp::viewporter::client::{
+            wp_viewport::{self, WpViewport},
+            wp_viewporter::{self, WpViewporter},
+        },
+    },
     registry::{ProvidesRegistryState, RegistryState},
     registry_handlers,
     seat::{
@@ -44,8 +52,10 @@ use wayland_client::{
 
 use crate::{
     engine::{Animation, FRAME_RATE},
+    module::{self, Module},
     options::Options,
     raster::{Damage, Rasterizer},
+    show::{LOAD_LIMIT, Picture, Reply, Worker},
     vt::Cell,
 };
 
@@ -77,11 +87,48 @@ struct OutputSurface {
     rendered_cells: Vec<Cell>,
     rendered_grid: (i32, i32),
     opaque_region: Option<(i32, i32)>,
+    worker: Option<Worker>,
+    viewport: Option<WpViewport>,
 }
 
 impl OutputSurface {
     fn matches(&self, surface: &wl_surface::WlSurface) -> bool {
         self.layer.wl_surface() == surface
+    }
+}
+
+/// What showing a module takes, in place of the rasterizer and the animation.
+struct Gallery {
+    module: Module,
+    seed: i32,
+    viewporter: WpViewporter,
+    replies: channel::Sender<Reply>,
+    workers: u64,
+}
+
+struct NoEvents;
+
+impl Dispatch2<WpViewporter, App> for NoEvents {
+    fn event(
+        &self,
+        _: &mut App,
+        _: &WpViewporter,
+        _: wp_viewporter::Event,
+        _: &Connection,
+        _: &QueueHandle<App>,
+    ) {
+    }
+}
+
+impl Dispatch2<WpViewport, App> for NoEvents {
+    fn event(
+        &self,
+        _: &mut App,
+        _: &WpViewport,
+        _: wp_viewport::Event,
+        _: &Connection,
+        _: &QueueHandle<App>,
+    ) {
     }
 }
 
@@ -97,7 +144,8 @@ struct App {
     keyboard: Option<wl_keyboard::WlKeyboard>,
     pointer: Option<wl_pointer::WlPointer>,
     last_pointer: Option<(f64, f64)>,
-    rasterizer: Rasterizer,
+    rasterizer: Option<Rasterizer>,
+    gallery: Option<Gallery>,
     animation: Option<Animation>,
     input: String,
     options: Options,
@@ -106,6 +154,7 @@ struct App {
     terminated: Arc<AtomicBool>,
     exit: bool,
     failure: Option<anyhow::Error>,
+    frames: QueueHandle<Self>,
 }
 
 /// Installed before the cursor is hidden, so a signal at any point still runs the cursor guard.
@@ -117,7 +166,13 @@ pub fn termination_flag() -> Result<Arc<AtomicBool>> {
     Ok(terminated)
 }
 
-pub fn run(input: String, options: Options, terminated: Arc<AtomicBool>) -> Result<()> {
+/// Shows the text effects, or the module when one is given, with its seed.
+pub fn run(
+    input: String,
+    options: Options,
+    module: Option<(Module, i32)>,
+    terminated: Arc<AtomicBool>,
+) -> Result<()> {
     let connection = Connection::connect_to_env().context("connecting to Wayland")?;
     let (globals, event_queue) =
         registry_queue_init(&connection).context("reading Wayland globals")?;
@@ -131,6 +186,35 @@ pub fn run(input: String, options: Options, terminated: Arc<AtomicBool>) -> Resu
     let layer_shell = LayerShell::bind(&globals, &qh).context("wlr-layer-shell unavailable")?;
     let shm = Shm::bind(&globals, &qh).context("wl_shm unavailable")?;
     let pool = SlotPool::new(4, &shm).context("creating shared-memory pool")?;
+    let gallery = match module {
+        Some((module, seed)) => {
+            let viewporter = globals
+                .bind(&qh, 1..=1, NoEvents)
+                .context("wp_viewporter unavailable")?;
+            let (replies, pictures) = channel::channel();
+            event_loop
+                .handle()
+                .insert_source(pictures, |event, _, app: &mut App| {
+                    if let channel::Event::Msg(reply) = event {
+                        app.hang(reply);
+                    }
+                })
+                .map_err(|error| anyhow!("registering the module: {error}"))?;
+            Some(Gallery {
+                module,
+                seed,
+                viewporter,
+                replies,
+                workers: 0,
+            })
+        }
+        None => None,
+    };
+    let rasterizer = if gallery.is_none() {
+        Some(Rasterizer::load()?)
+    } else {
+        None
+    };
     let now = Instant::now();
     let mut app = App {
         registry_state: RegistryState::new(&globals),
@@ -144,7 +228,8 @@ pub fn run(input: String, options: Options, terminated: Arc<AtomicBool>) -> Resu
         keyboard: None,
         pointer: None,
         last_pointer: None,
-        rasterizer: Rasterizer::load()?,
+        rasterizer,
+        gallery,
         animation: None,
         input,
         options,
@@ -153,14 +238,11 @@ pub fn run(input: String, options: Options, terminated: Arc<AtomicBool>) -> Resu
         terminated,
         exit: false,
         failure: None,
+        frames: qh.clone(),
     };
 
     while !app.exit {
-        let now = Instant::now();
-        let timeout = app
-            .next_engine_tick
-            .saturating_duration_since(now)
-            .min(Duration::from_millis(8));
+        let timeout = app.until_next_tick();
         event_loop
             .dispatch(timeout, &mut app)
             .context("dispatching Wayland events")?;
@@ -189,6 +271,10 @@ impl App {
         layer.set_size(0, 0);
         layer.set_exclusive_zone(-1);
         layer.set_keyboard_interactivity(KeyboardInteractivity::Exclusive);
+        let viewport = self
+            .gallery
+            .as_ref()
+            .map(|gallery| gallery.viewporter.get_viewport(layer.wl_surface(), qh, NoEvents));
         layer.commit();
         self.surfaces.push(OutputSurface {
             output,
@@ -204,7 +290,94 @@ impl App {
             rendered_cells: Vec::new(),
             rendered_grid: (0, 0),
             opaque_region: None,
+            worker: None,
+            viewport,
         });
+    }
+
+    fn until_next_tick(&self) -> Duration {
+        let now = Instant::now();
+        if self.gallery.is_none() {
+            return self
+                .next_engine_tick
+                .saturating_duration_since(now)
+                .min(Duration::from_millis(8));
+        }
+        // A picture and a frame callback wake the loop themselves, so what is
+        // left is the next picture's turn and a signal, which is polled for.
+        self.surfaces
+            .iter()
+            .filter(|surface| surface.frame_ready)
+            .filter_map(|surface| surface.worker.as_ref())
+            .filter(|worker| !worker.waiting)
+            .map(|worker| worker.due.saturating_duration_since(now))
+            .min()
+            .unwrap_or(Duration::MAX)
+            .min(Duration::from_millis(50))
+    }
+
+    /// Asks each display's module for a picture when its turn has come.
+    fn tick_gallery(&mut self) {
+        let Some(gallery) = &mut self.gallery else {
+            return;
+        };
+        let now = Instant::now();
+        for surface in &mut self.surfaces {
+            if !surface.configured {
+                continue;
+            }
+            let display = (
+                surface.width * surface.scale,
+                surface.height * surface.scale,
+            );
+            if surface
+                .worker
+                .as_ref()
+                .is_none_or(|worker| worker.display != display)
+            {
+                gallery.workers += 1;
+                surface.worker = Some(Worker::start(
+                    gallery.module.clone(),
+                    gallery.workers,
+                    display,
+                    gallery.seed.wrapping_add(gallery.workers as i32),
+                    gallery.replies.clone(),
+                ));
+            }
+            let worker = surface.worker.as_mut().expect("worker exists");
+            if worker.shown.is_none() && now - worker.started > LOAD_LIMIT {
+                self.failure = Some(anyhow!("the module drew nothing within five seconds"));
+                self.exit = true;
+                return;
+            }
+            if !worker.waiting && surface.frame_ready && now >= worker.due {
+                worker.ask();
+            }
+        }
+    }
+
+    /// Puts a picture up on the display it was drawn for.
+    fn hang(&mut self, reply: Reply) {
+        let displays = self.surfaces.len() as u32;
+        // A picture from a display that has gone or changed size has no place.
+        let Some(surface) = self.surfaces.iter_mut().find(|surface| {
+            surface
+                .worker
+                .as_ref()
+                .is_some_and(|worker| worker.id == reply.worker)
+        }) else {
+            return;
+        };
+        let result = reply.picture.and_then(|picture| {
+            let worker = surface.worker.as_mut().expect("worker exists");
+            worker.waiting = false;
+            worker.schedule(picture.period, picture.spent, displays);
+            present_picture(&self.compositor, &mut self.pool, surface, &self.frames, picture)
+        });
+        if let Err(error) = result {
+            self.failure = Some(error);
+            self.exit = true;
+        }
     }
 
     fn keyboard_transition(&mut self, transition: KeyboardTransition) {
@@ -221,6 +394,10 @@ impl App {
         let now = Instant::now();
         if self.terminated.load(Ordering::Relaxed) {
             self.request_dismiss();
+            return;
+        }
+        if self.gallery.is_some() {
+            self.tick_gallery();
             return;
         }
         if let Err(error) = self.ensure_animation() {
@@ -275,6 +452,9 @@ impl App {
     }
 
     fn ensure_animation(&mut self) -> Result<()> {
+        let Some(rasterizer) = &self.rasterizer else {
+            return Ok(());
+        };
         let Some((cols, rows)) = self
             .surfaces
             .iter()
@@ -284,7 +464,7 @@ impl App {
                     surface.width * surface.scale,
                     surface.height * surface.scale,
                 );
-                self.rasterizer.grid_size(width, height, surface.scale)
+                rasterizer.grid_size(width, height, surface.scale)
             })
             .max_by_key(|(cols, rows)| i64::from(*cols) * i64::from(*rows))
         else {
@@ -318,7 +498,7 @@ impl App {
         if !force && now < self.next_present {
             return;
         }
-        let Some(animation) = &self.animation else {
+        let (Some(animation), Some(rasterizer)) = (&self.animation, &mut self.rasterizer) else {
             return;
         };
         let (cells, cols, rows) = (animation.cells(), animation.cols(), animation.rows());
@@ -330,7 +510,7 @@ impl App {
             match present_surface(
                 &self.compositor,
                 &mut self.pool,
-                &mut self.rasterizer,
+                rasterizer,
                 surface,
                 qh,
                 cells,
@@ -417,6 +597,51 @@ fn present_surface(
     Ok(true)
 }
 
+fn present_picture(
+    compositor: &CompositorState,
+    pool: &mut SlotPool,
+    surface: &mut OutputSurface,
+    qh: &QueueHandle<App>,
+    picture: Picture,
+) -> Result<()> {
+    let worker = surface.worker.as_mut().expect("worker exists");
+    if worker.shown.as_ref() == Some(&picture.pixels) {
+        return Ok(());
+    }
+    let times = module::enlargement(worker.display, picture.size);
+    let (width, height) = (picture.size.0 * times, picture.size.1 * times);
+    let reusable = surface.buffer_size == (width, height)
+        && surface
+            .buffer
+            .as_ref()
+            .is_some_and(|buffer| pool.canvas(buffer).is_some());
+    if !reusable {
+        let (buffer, _) = pool
+            .create_buffer(width, height, width * 4, wl_shm::Format::Xrgb8888)
+            .context("creating layer buffer")?;
+        surface.buffer = Some(buffer);
+        surface.buffer_size = (width, height);
+    }
+    let buffer = surface.buffer.as_ref().expect("buffer exists");
+    let canvas = pool.canvas(buffer).context("mapping layer buffer")?;
+    module::enlarge(&picture.pixels, picture.size.0, times, canvas);
+    worker.shown = Some(picture.pixels);
+
+    let wl_surface = surface.layer.wl_surface();
+    buffer
+        .attach_to(wl_surface)
+        .context("attaching layer buffer")?;
+    if let Some(viewport) = &surface.viewport {
+        viewport.set_destination(surface.width, surface.height);
+    }
+    wl_surface.damage_buffer(0, 0, width, height);
+    wl_surface.frame(qh, FrameCallbackData(wl_surface.clone()));
+    update_opaque_region(compositor, surface)?;
+    surface.layer.commit();
+    surface.frame_ready = false;
+    Ok(())
+}
+
 fn update_opaque_region(compositor: &CompositorState, surface: &mut OutputSurface) -> Result<()> {
     let target = Some((surface.width, surface.height));
     if surface.opaque_region == target {
@@ -499,7 +724,10 @@ impl CompositorHandler for App {
             .find(|candidate| candidate.matches(surface))
         {
             output.scale = factor.max(1);
-            output.layer.wl_surface().set_buffer_scale(output.scale);
+            // A viewport sizes a module's pictures, whatever the scale.
+            if self.gallery.is_none() {
+                output.layer.wl_surface().set_buffer_scale(output.scale);
+            }
             output.buffer = None;
             output.rendered_cells.clear();
             output.dirty = true;
@@ -570,7 +798,13 @@ impl OutputHandler for App {
         _: &QueueHandle<Self>,
         output: wl_output::WlOutput,
     ) {
-        self.surfaces.retain(|surface| surface.output != output);
+        self.surfaces.retain(|surface| {
+            let keep = surface.output != output;
+            if !keep && let Some(viewport) = &surface.viewport {
+                viewport.destroy();
+            }
+            keep
+        });
         if self.surfaces.is_empty() {
             self.exit = true;
         }
@@ -601,6 +835,8 @@ impl LayerShellHandler for App {
             .map_or(surface.width.max(1), |value| value.get() as i32);
         surface.height = NonZeroU32::new(configure.new_size.1)
             .map_or(surface.height.max(1), |value| value.get() as i32);
+        // A module is started again for the size it is given now.
+        surface.worker = None;
         surface.configured = true;
         surface.dirty = true;
         surface.frame_ready = true;

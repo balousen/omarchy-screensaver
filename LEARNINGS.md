@@ -33,3 +33,9 @@ A stable change bit from the VT parser rejects completely unchanged engine outpu
 ## Signals are part of dismissal
 
 SIGINT, SIGTERM, SIGHUP, and SIGQUIT set an atomic dismissal flag. The normal event loop then exits at once, drops Wayland resources, and restores Hyprland cursor visibility. An abrupt default signal handler would bypass the cursor guard.
+
+## A module gets a thread and no imports
+
+A WebAssembly screensaver runs on a thread of its own for each output, asked for one picture at a time over a channel. The Wayland thread never waits for it, so a hang cannot hold up dismissal, and the process exits without joining it. Epoch interruption then ends the hang, and the exit status 1 lets Omarchy show the text effects instead.
+
+wasmtime was picked over wasmi by measuring `modules/embers.rs`: at 480x270 a frame took 0.2 ms compiled and 2.3 ms interpreted, and at 1280x720 1.4 ms and 15.5 ms. That is 4% of a core against 46% at 30 frames a second, for a binary about 9 MB larger.

@@ -21,6 +21,10 @@ pub struct Options {
     pub seed: Option<u64>,
     pub include_effects: Vec<String>,
     pub exclude_effects: Vec<String>,
+    pub module: Option<PathBuf>,
+    pub colors: String,
+    pub look: Option<PathBuf>,
+    pub seconds: u64,
 }
 
 impl Default for Options {
@@ -43,6 +47,10 @@ impl Default for Options {
             seed: None,
             include_effects: Vec::new(),
             exclude_effects: Vec::new(),
+            module: None,
+            colors: String::new(),
+            look: None,
+            seconds: 8,
         }
     }
 }
@@ -103,6 +111,10 @@ fn parse_from(args: impl IntoIterator<Item = String>) -> Result<Option<Options>>
                         .with_context(|| format!("--seed expects an integer, got '{value}'"))?,
                 );
             }
+            "--module" => out.module = Some(take("--module")?.into()),
+            "--colors" => out.colors = take("--colors")?,
+            "--look" => out.look = Some(take("--look")?.into()),
+            "--seconds" => out.seconds = int("--seconds", take("--seconds")?)?.max(2) as u64,
             "--headless" => out.headless = true,
             "--frames" => {
                 let value = int("--frames", take("--frames")?)?;
@@ -113,6 +125,9 @@ fn parse_from(args: impl IntoIterator<Item = String>) -> Result<Option<Options>>
             _ => bail!("unknown arg {raw}"),
         }
         i += 1;
+    }
+    if out.look.is_some() && out.module.is_none() {
+        bail!("--look needs a --module to look at");
     }
     Ok(Some(out))
 }
@@ -170,6 +185,10 @@ Frames are committed only after content invalidation and compositor readiness.
   --no-eol                omit trailing newline (default on)
   --no-restore-cursor     leave cursor hidden (default on)
   --seed N                deterministic RNG
+  --module PATH           show a WebAssembly screensaver instead of the text effects
+  --colors TEXT           the theme for a module, as omarchy-theme-color --all prints it
+  --look DIR              run a module without a display; writes early.ppm, late.ppm and cpu
+  --seconds N             how long to look (default 8)
   --headless              no Wayland; for tests
   --frames N              headless only (default 30)
   --cols N --rows N       headless canvas (default 80x24)
@@ -183,6 +202,18 @@ then the bundled assets/screensaver.txt.
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_a_module() {
+        let parse = |args: &[&str]| parse_from(args.iter().map(|arg| (*arg).to_owned()));
+        let options = parse(&["--module", "a.wasm", "--colors=red\t#ff0000", "force"])
+            .unwrap()
+            .expect("unexpected help");
+        assert_eq!(options.module, Some("a.wasm".into()));
+        assert_eq!(options.colors, "red\t#ff0000");
+        assert!(options.force);
+        assert!(parse(&["--look", "/tmp"]).is_err());
+    }
 
     #[test]
     fn parses_force_and_effect() {

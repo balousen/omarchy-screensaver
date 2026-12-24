@@ -23,9 +23,15 @@ omarchy-launch-screensaver [force] [options]
 - `--effect NAME`: pin one effect instead of picking at random; the names are ttfx's effects (`ttfx --help`)
 - `--include-effects LIST`, `--exclude-effects LIST`: narrow the random pick
 - `--seed N`: repeat the same effect and animation
+- `--module PATH`: show a WebAssembly screensaver instead of the text effects, with `--colors TEXT` for the theme as `omarchy-theme-color --all` prints it
+- `--look DIR --seconds N`: run a module without a display, leaving two pictures and the CPU it used
 - `--headless --frames N --cols N --rows N`: render without a display, for tests
 
 `--help` lists the rest.
+
+## WebAssembly screensavers
+
+A module imports nothing and exports its memory, `init(width, height, seed)` and `frame(milliseconds)`, which returns the address of its pixels. [`src/module.rs`](src/module.rs) loads and limits it, [`modules/embers.rs`](modules/embers.rs) is an example with its build command, and Omarchy's `docs/screensavers.md` describes the format.
 
 ## Build and test
 
