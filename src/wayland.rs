@@ -207,6 +207,13 @@ impl App {
         });
     }
 
+    fn remove_surfaces(&mut self, gone: impl Fn(&OutputSurface) -> bool) {
+        self.surfaces.retain(|surface| !gone(surface));
+        if self.surfaces.is_empty() {
+            self.exit = true;
+        }
+    }
+
     fn keyboard_transition(&mut self, transition: KeyboardTransition) {
         if transition.dismisses() {
             self.request_dismiss();
@@ -570,16 +577,14 @@ impl OutputHandler for App {
         _: &QueueHandle<Self>,
         output: wl_output::WlOutput,
     ) {
-        self.surfaces.retain(|surface| surface.output != output);
-        if self.surfaces.is_empty() {
-            self.exit = true;
-        }
+        self.remove_surfaces(|surface| surface.output == output);
     }
 }
 
 impl LayerShellHandler for App {
-    fn closed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &LayerSurface) {
-        self.exit = true;
+    // Sent when a display goes away, often before its output does. The other displays keep going.
+    fn closed(&mut self, _: &Connection, _: &QueueHandle<Self>, layer: &LayerSurface) {
+        self.remove_surfaces(|surface| surface.layer.wl_surface() == layer.wl_surface());
     }
 
     fn configure(
